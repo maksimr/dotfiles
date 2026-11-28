@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install or update on systemd Linux. Run as root on the destination server.
-# ssh root@<ip> 'bash -s' < install_cliproxyapi_vps.sh
+# ssh root@<ip> 'bash -s' < vps_install_cliproxyapi.sh
 set -euo pipefail
 umask 077
 

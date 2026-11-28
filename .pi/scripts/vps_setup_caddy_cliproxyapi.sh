@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run on a Debian/Ubuntu VPS: sudo bash setup_caddy_cliproxyapi.sh PUBLIC_IPV4
-# ssh root@<ip> 'bash -s -- <ip>' < ~/.dotfiles/.pi/scripts/setup_caddy_cliproxyapi.sh
+# ssh root@<ip> 'bash -s -- <ip>' < ~/.dotfiles/.pi/scripts/vps_setup_caddy_cliproxyapi.sh
 set -euo pipefail
 export LC_ALL=C
 
