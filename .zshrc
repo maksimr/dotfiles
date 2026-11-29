@@ -23,7 +23,7 @@ setopt HIST_EXPIRE_DUPS_FIRST
 unsetopt HIST_VERIFY
 
 if [[ $- == *i* ]]; then # only if we are in interactive mode
-  if [ -z "$TMUX" ]; then # not inside tmux
+  if [[ -z "$TMUX" && -z "$REX_BLOCK" ]]; then # not inside tmux or Rex
     if [ -z "$INSIDE_EMACS" ]; then # not inside emacs
       if [ "$TERM_PROGRAM" != "vscode" ]; then # not inside vscode
         if [ "$TERM_PROGRAM" != "zed" ]; then # not inside zed
