@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Install or update on systemd Linux. Run as root on the destination server.
 # ssh root@<ip> 'bash -s' < vps_install_cliproxyapi.sh
+# Restart cliproxyapi after editing /etc/cliproxyapi/config.yaml:
+# systemctl restart cliproxyapi && systemctl is-active cliproxyapi
 set -euo pipefail
 umask 077
 
