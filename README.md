@@ -37,3 +37,15 @@ Load and run.
 ```bash
 curl -sL https://raw.githubusercontent.com/maksimr/dotfiles/main/.local/bin/udot | bash -s -- use https://github.com/maksimr/dotfiles
 ```
+
+```bash
+curl -fsSL https://mise.run | sh
+```
+
+```bash
+mise bootstrap --from https://github.com/maksimr/dotfiles.git --from-dir ~/.dotfiles --config-dir .config/mise
+```
+
+```bash
+mise -E pi bootstrap --from https://github.com/maksimr/dotfiles.git --from-dir ~/.dotfiles --config-dir .config/mise --save-env
+```

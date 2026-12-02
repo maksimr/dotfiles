@@ -1,0 +1,67 @@
+[dotfile_groups.home]
+root = "."
+target = "~"
+mode = "symlink-each"
+exclude = [
+  ".git",
+  ".gitignore",
+  ".DS_Store",
+  ".vscode",
+  ".delta",
+  ".dotignore",
+  "node_modules",
+  "package-lock.json",
+  "README.md",
+  "bootstrap.sh",
+  ".config/mise",
+  "/.pi",
+  "/.local/bin",
+]
+
+[dotfile_groups.pi]
+root = ".pi"
+target = "~/.pi"
+mode = "symlink-each"
+exclude = [
+  ".git",
+  ".gitignore",
+  ".DS_Store",
+  ".vscode",
+  "node_modules",
+  "package-lock.json",
+  "README.md",
+]
+
+[dotfile_groups.bin]
+root = ".local/bin"
+target = "~/.local/bin"
+mode = "symlink-each"
+exclude = [
+  ".DS_Store",
+  "README.md",
+]
+
+[bootstrap.hooks.pre-packages]
+description = "Install Homebrew"
+run = '''
+if [ "$(uname -s)" = "Darwin" ] && ! command -v brew >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/brew ] && [ ! -x /usr/local/bin/brew ]; then
+  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+fi
+'''
+
+[bootstrap.packages]
+# Essential
+"brew-cask:1password" = { os = "macos" }
+"brew-cask:rectangle" = { os = "macos" }
+"brew-cask:font-jetbrains-mono" = { os = "macos" }
+
+# Terminal
+"brew-cask:ghostty" = { os = "macos" }
+"brew:tmux" = { os = "macos" }
+"brew:zoxide" = { os = "macos" }
+"brew:neovim" = { os = "macos" }
+
+# Docker
+"brew:colima" = { os = "macos" }
+"brew:docker" = { os = "macos" }
+"brew:docker-buildx" = { os = "macos" }

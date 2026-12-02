@@ -8,3 +8,4 @@
 .tokensave/
 .claude/.headroom_wrap_marker.json
 .delta
+.config/mise/*.local.toml
