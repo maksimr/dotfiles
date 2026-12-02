@@ -65,3 +65,6 @@ fi
 "brew:colima" = { os = "macos" }
 "brew:docker" = { os = "macos" }
 "brew:docker-buildx" = { os = "macos" }
+
+[tools]
+node = "24"
