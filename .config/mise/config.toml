@@ -49,6 +49,20 @@ if [ "$(uname -s)" = "Darwin" ] && ! command -v brew >/dev/null 2>&1 && [ ! -x /
 fi
 '''
 
+[bootstrap.hooks.post-defaults]
+description = "Set the macOS Terminal profile"
+run = '''
+if [ "$(uname -s)" = "Darwin" ]; then
+  set -e
+  name='Maksim Ryzhikov'
+  config=$(realpath {{ mise_config_dir | quote }}/config.toml)
+  profile=$(plutil -convert xml1 -o - "${config%/*}/../terminal/$name.terminal")
+  defaults write com.apple.Terminal 'Window Settings' -dict-add "$name" "$profile"
+  defaults write com.apple.Terminal 'Default Window Settings' -string "$name"
+  defaults write com.apple.Terminal 'Startup Window Settings' -string "$name"
+fi
+'''
+
 [bootstrap.packages]
 # Essential
 "brew-cask:1password" = { os = "macos" }
