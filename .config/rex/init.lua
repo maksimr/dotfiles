@@ -17,6 +17,7 @@ rex.bind("ctrl+a>h", "pane.focus.left")
 rex.bind("ctrl+a>j", "pane.focus.down")
 rex.bind("ctrl+a>k", "pane.focus.up")
 rex.bind("ctrl+a>l", "pane.focus.right")
+rex.bind("ctrl+a>z", "pane.zoom")
 
 -- Rex measures divider movement in percent, not terminal cells.
 rex.bind("ctrl+a>shift+,", "pane.resize", { direction = "left", amount = 3 })
