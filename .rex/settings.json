@@ -2,7 +2,7 @@
   "Workspace.activityGrouping": "priority",
   "Workspace.activityGroupingResetToPriority": true,
   "Workspace.cursorShader": "warp",
-  "Workspace.cursorShadersEnabled": false,
+  "Workspace.cursorShadersEnabled": true,
   "Workspace.darkThemeID": "merino-dark",
   "Workspace.experiments.isAdvancedAppearanceEnabled": true,
   "Workspace.inactivePaneFadeMode": "both",
