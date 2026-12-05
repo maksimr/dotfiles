@@ -9,10 +9,12 @@ rex.bind("ctrl+a>ctrl+l", "client.tab.next")
 
 -- %, | split right; ", -, _ split down on a US keyboard.
 rex.bind("ctrl+a>shift+5", "pane.split.right")
+rex.bind("cmd+\\", "pane.split.right")
 rex.bind("ctrl+a>shift+\\", "pane.split.right")
 rex.bind("ctrl+a>shift+'", "pane.split.down")
 rex.bind("ctrl+a>-", "pane.split.down")
 rex.bind("ctrl+a>shift+-", "pane.split.down")
+rex.bind("cmd+'", "pane.split.down")
 
 rex.bind("ctrl+a>h", "pane.focus.left")
 rex.bind("ctrl+a>j", "pane.focus.down")
