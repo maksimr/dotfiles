@@ -2,6 +2,7 @@ rex.bind("ctrl+a>a", "pane.send_key", { key = "ctrl+a" })
 rex.bind("ctrl+a>ctrl+a", "pane.focus_next")
 rex.bind("ctrl+a>r", "client.config.reload")
 rex.bind("cmd+b", "client.sidebar.toggle")
+rex.bind("cmd+g", "pane.new_floating")
 
 rex.bind("ctrl+a>c", "client.tab.new")
 rex.bind("ctrl+a>ctrl+h", "client.tab.previous")
