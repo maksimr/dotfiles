@@ -19,7 +19,7 @@
   "Workspace.terminalCellHeightPercent": 0.0,
   "Workspace.terminalCursorStyle": "underline",
   "Workspace.terminalFontName": "JetBrains Mono",
-  "Workspace.terminalFontPointSize": 28.0,
+  "Workspace.terminalFontPointSize": 32.0,
   "Workspace.terminalFontSmoothing": true,
   "Workspace.terminalFontStyle": "Thin",
   "Workspace.terminalImproveTextContrast": true,
