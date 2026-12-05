@@ -409,6 +409,7 @@ nnoremap <leader>to :bel 8split<cr>:term<cr>i
 
 inoremap jk <esc>
 vnoremap <C-c> "+yy
+xnoremap <D-c> "+y
 onoremap in( :<c-u>normal! f(vi(<cr>
 onoremap ip( :<c-u>normal! F)vi(<cr>
 onoremap an( :<c-u>normal! f(va(<cr>
