@@ -4,6 +4,7 @@ rex.bind("ctrl+a>r", "client.config.reload")
 rex.bind("cmd+b", "client.sidebar.toggle")
 rex.bind("cmd+g", "pane.new_floating")
 
+rex.bind("ctrl+a>w", "pane.go_to")
 rex.bind("ctrl+a>c", "client.tab.new")
 rex.bind("ctrl+a>ctrl+h", "client.tab.previous")
 rex.bind("ctrl+a>ctrl+l", "client.tab.next")
