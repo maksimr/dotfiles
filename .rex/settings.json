@@ -5,6 +5,7 @@
   "Workspace.cursorShadersEnabled": true,
   "Workspace.darkThemeID": "merino-dark",
   "Workspace.experiments.isAdvancedAppearanceEnabled": true,
+  "Workspace.experiments.usesNewQuickSwitcher": true,
   "Workspace.inactivePaneFadeMode": "both",
   "Workspace.interfaceStyle": "useTheme",
   "Workspace.lightThemeID": "merino-light",
