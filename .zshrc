@@ -370,6 +370,10 @@ if [ "$(command -v kubectl)"  ]; then
   _eval_and_cache 'kubectl' 'kubectl completion zsh'
 fi
 
+if [ "$(command -v rex)"  ]; then
+  _eval_and_cache 'rex' 'rex completion zsh'
+fi
+
 # http://www.gitignore.io/cli
 if [ "$(command -v curl)" ]
 then
