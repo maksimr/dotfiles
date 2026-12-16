@@ -3,9 +3,10 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        'Usage: ./setup-awg.sh [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [USER@]VPS_IP [SUBNET]' \
-        '  ./setup-awg.sh 203.0.113.10 10.77.43.0/24' \
-        '  ./setup-awg.sh -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10' \
+        "Usage: $0 [-v 2.x|3.x] [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [USER@]VPS_IP [SUBNET]" \
+        "  $0 203.0.113.10 10.77.43.0/24" \
+        "  $0 -v 3.x -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
+        'Default protocol: 2.x. Both client apps must support the selected protocol.' \
         'Fresh Ubuntu 24.04 or 26.04, root (default) or passwordless sudo.' \
         'SSH prompts for a password if needed. For -f, install sshpass and verify the host key first.' \
         'Default subnet: random private /24. Supply a private network CIDR up to /29.' \
@@ -14,8 +15,10 @@ usage() {
 
 ssh_cmd=(ssh)
 ssh_args=(-o ServerAliveInterval=30)
-while getopts ':i:f:p:h' opt; do
+version=2.x
+while getopts ':v:i:f:p:h' opt; do
     case $opt in
+        v) version=$OPTARG ;;
         i) ssh_args+=(-i "$OPTARG" -o IdentitiesOnly=yes) ;;
         f) ssh_cmd=(sshpass -f "$OPTARG" ssh -o StrictHostKeyChecking=yes -o PreferredAuthentications=password) ;;
         p) ssh_args+=(-p "$OPTARG") ;;
@@ -24,6 +27,9 @@ while getopts ':i:f:p:h' opt; do
     esac
 done
 shift $((OPTIND - 1))
+if [[ $version != 2.x && $version != 3.x ]]; then
+    echo 'Expected -v 2.x or -v 3.x.' >&2; exit 2
+fi
 if (( $# < 1 || $# > 2 )); then usage >&2; exit 2; fi
 host=$1
 [[ $host == *@* ]] || host=root@$host
@@ -38,10 +44,10 @@ fi
 run=bash
 [[ $host == root@* ]] || run='sudo -n bash'
 # Read the actual server-side SSH port before sudo drops SSH_CONNECTION.
-remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\""
+remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\" $version"
 "${ssh_cmd[@]}" "${ssh_args[@]}" "$host" "$remote" <<'REMOTE'
 set -euo pipefail
-endpoint=$1 subnet=$2 ssh_port=$3
+endpoint=$1 subnet=$2 ssh_port=$3 version=$4
 fail() { echo "$*" >&2; exit 1; }
 # shellcheck source=/dev/null
 source /etc/os-release
@@ -76,7 +82,7 @@ print(net[1], net[2], net[3])
 PY
 )
 read -r server pc1 pc2 <<< "$addresses"
-echo "Installing AmneziaWG 2.0 on $endpoint:51820, subnet $subnet"
+echo "Installing AmneziaWG $version on $endpoint:51820, subnet $subnet"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -qy --no-install-recommends ca-certificates curl gpg ufw iptables "linux-headers-$(uname -r)"
@@ -108,6 +114,21 @@ H2 = 1233374702-1326923509
 H3 = 1678992258-1689940433
 H4 = 1763420496-1994608738
 I1 = <r 93>'
+if [[ $version == 3.x ]]; then
+    header_key=$(awg genkey)
+    params+="
+HeaderProtectionKey = $header_key
+ContentPaddingAddition = 32-128"
+    # Older modules may silently ignore 3.x settings. Check before committing any profiles.
+    (
+        probe=awgtest$$
+        ip link add "$probe" type amneziawg
+        trap 'ip link del "$probe"' EXIT
+        printf '[Interface]\n%s\n' "$params" | awg setconf "$probe" /dev/stdin 2>/dev/null || fail 'Cannot apply AmneziaWG 3.x settings.'
+        live=$(awg showconf "$probe")
+        [[ $live == *"HeaderProtectionKey = $header_key"* && $live == *'ContentPaddingAddition = 32-128'* ]] || fail 'The loaded module does not support AmneziaWG 3.x.'
+    )
+fi
 cat > awg0.conf <<EOF
 [Interface]
 PrivateKey = $server_key
@@ -160,6 +181,6 @@ install -Dm600 awg0.conf "$conf"
 mv -T clients /root/awg
 systemctl enable --now awg-quick@awg0
 [[ $(awg show awg0 listen-port) == 51820 && $(awg show awg0 peers | wc -l) == 2 ]] || fail 'Check awg-quick@awg0.'
-echo "AmneziaWG ready at $endpoint:51820/udp. Server $server, subnet $subnet."
+echo "AmneziaWG $version ready at $endpoint:51820/udp. Server $server, subnet $subnet."
 echo 'Private client profiles and QR codes: /root/awg/{PC1,PC2}.{conf,png}'
 REMOTE

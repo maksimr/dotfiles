@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keenetic IPv4 static route import/export. Requires Python 3, no extra packages.
+# Keenetic interfaces and IPv4 static routes. Requires Python 3, no extra packages.
 exec python3 - "$@" <<'PY'
 import argparse
 import getpass
@@ -13,15 +13,20 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-p = argparse.ArgumentParser(prog='keenetic.sh', description='Export static routes to stdout, or add routes from a .bat file. Omit --password to prompt.')
-p.add_argument('command', choices=['routes:download', 'routes:upload'])
+p = argparse.ArgumentParser(prog='keenetic.sh', description='List interfaces, export static IPv4 routes, upload a .bat file, or remove all static IPv4 routes on one interface. Omit --password to prompt.')
+p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove-all'])
 p.add_argument('--host', default='192.168.1.1', help='router host or HTTPS URL (bare host uses HTTP; default: %(default)s)')
 p.add_argument('--user', default='admin', help='router username (default: %(default)s)')
 p.add_argument('--password')
-p.add_argument('--interface', required=True, help='interface ID or exact description, e.g. PF1')
+p.add_argument('--interface', help='required for routes: interface ID or exact description, e.g. PF1')
 p.add_argument('--exclusive-route', choices=('true', 'false'), help='upload only: set or clear the exclusive flag on new and matching routes')
 p.add_argument('file', nargs='?')
 a = p.parse_intermixed_args()
+if a.command == 'interfaces:list':
+    if a.interface is not None:
+        p.error('interfaces:list does not take --interface')
+elif not a.interface:
+    p.error('route commands require --interface')
 if (a.command == 'routes:upload') != bool(a.file):
     p.error('only routes:upload takes a .bat file, and it requires one')
 if a.exclusive_route is not None and not a.file:
@@ -98,17 +103,48 @@ def parse_file():
             routes[net] = value
     return routes
 
+def remove_command(route):
+    if not (route.get('host') or route.get('network')):
+        raise ValueError('cannot remove a route without a destination')
+    key = {k: route[k] for k in ('host', 'network', 'mask', 'gateway', 'interface', 'metric') if k in route}
+    return {'ip': {'route': dict(key, no=True)}}
+
+BATCH_SIZE = 100
+
+def apply_batches(batches, operation):
+    if not batches:
+        return
+    try:
+        for commands in batches:
+            batch(commands)
+        batch([{'system': {'configuration': {'save': {}}}}])
+    except Exception:
+        print(f'{operation} incomplete: some routes may have changed. Check running routes and save status.', file=sys.stderr)
+        raise
+
 def main():
     wanted = parse_file() if a.file else {}
     login()
     interfaces = json.loads(request('/rci/show/interface'))
+    if a.command == 'interfaces:list':
+        for i in interfaces.values():
+            print(i['id'], i.get('description') or '', sep='\t')
+        return
     matches = {i['id'] for i in interfaces.values() if a.interface in (i['id'], i.get('description'))}
     if len(matches) != 1:
         raise ValueError(f'unknown or ambiguous interface: {a.interface}')
     iface = matches.pop()
+    if not isinstance(iface, str) or not iface:
+        raise ValueError('invalid interface ID')
     config = json.loads(request('/rci/show/sc/ip/route'))
     if not isinstance(config, list):
         raise ValueError('expected configured IPv4 route list')
+    if a.command == 'routes:remove-all':
+        commands = [remove_command(r) for r in config if r.get('interface') == iface]
+        batches = [commands[i:i+BATCH_SIZE] for i in range(0, len(commands), BATCH_SIZE)]
+        apply_batches(batches, 'Removal')
+        print(f'{iface}: removed {len(commands)} routes.', file=sys.stderr)
+        return
     existing = {}
     lines = []
     for r in config:
@@ -147,8 +183,7 @@ def main():
                 raise ValueError(f'{net} already has a different route; nothing uploaded')
             route = dict(matches[0])  # Keep the router's comment, metric and auto setting.
             route.pop('index', None)
-            key = {k: route[k] for k in ('host', 'network', 'mask', 'gateway', 'interface', 'metric') if k in route}
-            changes.append({'ip': {'route': dict(key, no=True)}})
+            changes.append(remove_command(route))
             updated += 1
         else:
             added += 1
@@ -156,17 +191,10 @@ def main():
             route['reject'] = reject
         changes.append({'ip': {'route': route}})
         # Do not split a delete/add pair across requests.
-        if not batches or len(batches[-1]) + len(changes) > 100:
+        if not batches or len(batches[-1]) + len(changes) > BATCH_SIZE:
             batches.append([])
         batches[-1].extend(changes)
-    if batches:
-        try:
-            for commands in batches:
-                batch(commands)
-            batch([{'system': {'configuration': {'save': {}}}}])
-        except Exception:
-            print('Upload incomplete: some routes may have been removed or added. Check running routes and save status.', file=sys.stderr)
-            raise
+    apply_batches(batches, 'Upload')
     print(f'{iface}: added {added}, updated {updated}, skipped {len(wanted) - added - updated} existing.', file=sys.stderr)
 
 try:
