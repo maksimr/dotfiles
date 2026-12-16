@@ -13,13 +13,16 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-p = argparse.ArgumentParser(prog='keenetic.sh', description='List internet connections, export static IPv4 routes, upload a .bat file, or remove all static IPv4 routes on one interface. Omit --password to prompt.')
-p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove-all'])
+p = argparse.ArgumentParser(prog='keenetic.sh', description='List internet connections, export, upload or remove static IPv4 routes on one interface. Omit --password to prompt.')
+p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove', 'routes:remove-all'])
 p.add_argument('--host', default='192.168.1.1', help='router host or HTTPS URL (bare host uses HTTP; default: %(default)s)')
 p.add_argument('--user', default='admin', help='router username (default: %(default)s)')
 p.add_argument('--password')
 p.add_argument('--interface', help='required for routes: interface ID or exact description, e.g. PF1')
 p.add_argument('--exclusive-route', choices=('true', 'false'), help='upload only: set or clear the exclusive flag on new and matching routes')
+selector = p.add_mutually_exclusive_group()
+selector.add_argument('--ip', type=ipaddress.IPv4Address, help='routes:remove only: exact IPv4 host route (/32)')
+selector.add_argument('--comment', help='routes:remove only: all routes with this exact comment (text after rem)')
 p.add_argument('file', nargs='?')
 a = p.parse_intermixed_args()
 if a.command == 'interfaces:list':
@@ -31,6 +34,11 @@ if (a.command == 'routes:upload') != bool(a.file):
     p.error('only routes:upload takes a .bat file, and it requires one')
 if a.exclusive_route is not None and not a.file:
     p.error('--exclusive-route is only valid for routes:upload')
+if a.command == 'routes:remove':
+    if a.ip is None and not (a.comment or '').strip():
+        p.error('routes:remove requires --ip or a non-empty --comment')
+elif a.ip is not None or a.comment is not None:
+    p.error('--ip and --comment are only valid for routes:remove')
 base = a.host.rstrip('/') if '://' in a.host else 'http://' + a.host
 url = urlsplit(base)
 if url.scheme not in ('http', 'https') or not url.hostname or url.username is not None or url.path or url.query or url.fragment:
@@ -140,8 +148,14 @@ def main():
     config = json.loads(request('/rci/show/sc/ip/route'))
     if not isinstance(config, list):
         raise ValueError('expected configured IPv4 route list')
-    if a.command == 'routes:remove-all':
-        commands = [remove_command(r) for r in config if r.get('interface') == iface]
+    if a.command in ('routes:remove', 'routes:remove-all'):
+        routes = [r for r in config if r.get('interface') == iface]
+        if a.ip is not None:
+            routes = [r for r in routes if (r.get('host') or r.get('network')) == str(a.ip)
+                      and r.get('mask', '255.255.255.255') == '255.255.255.255']
+        elif a.comment is not None:
+            routes = [r for r in routes if r.get('comment') == a.comment]
+        commands = [remove_command(r) for r in routes]
         batches = [commands[i:i+BATCH_SIZE] for i in range(0, len(commands), BATCH_SIZE)]
         apply_batches(batches, 'Removal')
         print(f'{iface}: removed {len(commands)} routes.', file=sys.stderr)
