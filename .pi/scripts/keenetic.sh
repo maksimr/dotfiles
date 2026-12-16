@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keenetic interfaces and IPv4 static routes. Requires Python 3, no extra packages.
+# Keenetic interfaces, IPv4 static routes and DNS routing lists. Requires Python 3, no extra packages.
 exec python3 - "$@" <<'PY'
 import argparse
 import getpass
@@ -13,26 +13,32 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-p = argparse.ArgumentParser(prog='keenetic.sh', description='List internet connections, export, upload or remove static IPv4 routes on one interface. Omit --password to prompt.')
-p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove', 'routes:remove-all'])
+p = argparse.ArgumentParser(prog='keenetic.sh', description='Manage Keenetic interfaces, static IPv4 routes and DNS routing lists. Downloads go to stdout. Omit --password to prompt.')
+p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove', 'routes:remove-all', 'dns:download', 'dns:upload'])
 p.add_argument('--host', default='192.168.1.1', help='router host or HTTPS URL (bare host uses HTTP; default: %(default)s)')
 p.add_argument('--user', default='admin', help='router username (default: %(default)s)')
 p.add_argument('--password')
 p.add_argument('--interface', help='required for routes: interface ID or exact description, e.g. PF1')
-p.add_argument('--exclusive-route', choices=('true', 'false'), help='upload only: set or clear the exclusive flag on new and matching routes')
+p.add_argument('--list', dest='list_name', help='DNS list name or ID; dns:upload creates or replaces the named list')
+p.add_argument('--exclusive-route', choices=('true', 'false'), help='routes:upload only: set or clear the exclusive flag on new and matching routes')
 selector = p.add_mutually_exclusive_group()
 selector.add_argument('--ip', type=ipaddress.IPv4Address, help='routes:remove only: exact IPv4 host route (/32)')
 selector.add_argument('--comment', help='routes:remove only: all routes with this exact comment (text after rem)')
-p.add_argument('file', nargs='?')
+p.add_argument('file', nargs='?', help='routes:upload: .bat file; dns:upload: one domain, IP or CIDR per line')
 a = p.parse_intermixed_args()
-if a.command == 'interfaces:list':
-    if a.interface is not None:
-        p.error('interfaces:list does not take --interface')
-elif not a.interface:
-    p.error('route commands require --interface')
-if (a.command == 'routes:upload') != bool(a.file):
-    p.error('only routes:upload takes a .bat file, and it requires one')
-if a.exclusive_route is not None and not a.file:
+if a.command.startswith('routes:'):
+    if not a.interface:
+        p.error('route commands require --interface')
+elif a.interface is not None:
+    p.error(f'{a.command} does not take --interface')
+if a.command.startswith('dns:'):
+    if not (a.list_name or '').strip():
+        p.error('DNS commands require --list')
+elif a.list_name is not None:
+    p.error('--list is only valid for DNS commands')
+if a.command.endswith(':upload') != (a.file is not None):
+    p.error('uploads require a file; other commands do not take one')
+if a.exclusive_route is not None and a.command != 'routes:upload':
     p.error('--exclusive-route is only valid for routes:upload')
 if a.command == 'routes:remove':
     if a.ip is None and not (a.comment or '').strip():
@@ -77,6 +83,7 @@ def batch(commands):
     if not isinstance(replies, list) or len(replies) != len(commands):
         raise ValueError('unexpected RCI batch response')
     for cmd, reply in zip(commands, replies):
+        command = cmd.get('parse')
         while isinstance(cmd, dict) and len(cmd) == 1 and 'status' not in reply:
             k, cmd = next(iter(cmd.items()))
             reply = reply[k]
@@ -85,7 +92,8 @@ def batch(commands):
             raise ValueError('missing RCI command status')
         for s in statuses:
             if s.get('status') != 'message':
-                raise ValueError(s.get('message') or str(s))
+                message = s.get('message') or str(s)
+                raise ValueError(f'{command}: {message}' if command else message)
 
 pattern = re.compile(r'route\s+add\s+([\d.]+)\s+mask\s+([\d.]+)\s+([\d.]+)(?:\s+::\s*rem(?:\s+(.*))?)?', re.I)
 def parse_file():
@@ -118,19 +126,105 @@ def remove_command(route):
     return {'ip': {'route': dict(key, no=True)}}
 
 BATCH_SIZE = 100
+DNS_LIST_LIMIT = 300
 
-def apply_batches(batches, operation):
+def apply_batches(batches, operation, verify=None):
     if not batches:
         return
     try:
         for commands in batches:
             batch(commands)
+        if verify:
+            verify()
         batch([{'system': {'configuration': {'save': {}}}}])
     except Exception:
         print(f'{operation} incomplete: some routes may have changed. Check running routes and save status.', file=sys.stderr)
         raise
 
+def dns_file():
+    entries = {}
+    with open(a.file, encoding='utf-8-sig') as f:
+        for i, line in enumerate(f, 1):
+            value = line.strip().lower()
+            if not value:
+                continue
+            try:
+                if '/' in value or ':' in value or re.fullmatch(r'[0-9.]+', value):
+                    value = str(ipaddress.ip_network(value) if '/' in value else ipaddress.ip_address(value))
+                else:
+                    value = value.encode('idna').decode('ascii')
+                    if len(value) > 253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label)
+                                                   for label in value.split('.')):
+                        raise ValueError('invalid domain')
+            except ValueError as e:
+                raise ValueError(f'{a.file}:{i}: {e}') from e
+            entries[value] = None
+    if not entries:
+        raise ValueError('refusing to upload an empty DNS list')
+    if len(entries) > DNS_LIST_LIMIT:
+        raise ValueError(f'{len(entries)} entries exceed the {DNS_LIST_LIMIT}-entry DNS list limit; split the file into separate lists. Nothing uploaded.')
+    return entries
+
+def dns_groups():
+    groups = json.loads(request('/rci/show/rc/object-group/fqdn'))
+    if not isinstance(groups, dict) or not all(isinstance(g, dict) for g in groups.values()):
+        raise ValueError('expected configured DNS lists')
+    return groups
+
+def dns_list():
+    wanted = dns_file() if a.file else None
+    login()
+    groups = dns_groups()
+    matches = [key for key, g in groups.items() if a.list_name in (key, g.get('description'))]
+    if len(matches) > 1:
+        raise ValueError(f'ambiguous DNS list: {a.list_name}')
+    if matches:
+        key = matches[0]
+    else:
+        if wanted is None:
+            raise ValueError(f'unknown DNS list: {a.list_name}')
+        if not re.fullmatch(r'[\w .()-]+', a.list_name):
+            raise ValueError('invalid new DNS list name')
+        ids = (f'domain-list{i}' for i in range(len(groups) + 1))
+        key = next(k for k in ids if k not in groups)
+    group = groups.get(key, {})
+    if group.get('exclude'):
+        raise ValueError('plain DNS lists cannot represent exclusions')
+    current = [item['address'] for item in group.get('include', [])]
+    if wanted is None:
+        for entry in current:
+            print(entry)
+        return
+
+    # Keep the group ID so existing DNS routing rules stay attached.
+    if not re.fullmatch(r'[\w.-]+', key) or not all(re.fullmatch(r'[\w.:/-]+', v) for v in [*current, *wanted]):
+        raise ValueError('invalid DNS list ID or address')
+    prefix = f'object-group fqdn {key}'
+    batches = []
+    if not matches:
+        batches.append([{'parse': prefix}])
+        batches.append([{'parse': f'{prefix} description "{a.list_name}"'}])
+    existing = set(current)
+    additions = [{'parse': f'{prefix} include {v}'} for v in wanted if v not in existing]
+    removals = [{'parse': f'no {prefix} include {v}'} for v in current if v not in wanted]
+    # Free only the slots needed before adding new entries to a full list.
+    free = max(0, len(existing) + len(additions) - DNS_LIST_LIMIT)
+    for cmds in (removals[:free], additions, removals[free:]):
+        batches.extend(cmds[i:i+BATCH_SIZE] for i in range(0, len(cmds), BATCH_SIZE))
+
+    def verify():
+        running = dns_groups()[key]
+        if not matches and running.get('description') != a.list_name:
+            raise ValueError('router did not create the requested DNS list')
+        if {v['address'] for v in running.get('include', [])} != wanted.keys():
+            raise ValueError('router DNS list differs from upload; configuration not saved')
+
+    apply_batches(batches, 'DNS upload', verify)
+    print(f'{a.list_name}: {len(wanted)} entries.', file=sys.stderr)
+
 def main():
+    if a.command.startswith('dns:'):
+        return dns_list()
     wanted = parse_file() if a.file else {}
     login()
     interfaces = json.loads(request('/rci/show/interface'))
