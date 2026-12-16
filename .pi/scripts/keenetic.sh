@@ -137,7 +137,7 @@ def main():
     if a.command == 'interfaces:list':
         for i in interfaces.values():
             if i.get('global'):
-                print(i['id'], i.get('description') or '', sep='\t')
+                print(i.get('description') or i['id'])
         return
     matches = {i['id'] for i in interfaces.values() if a.interface in (i['id'], i.get('description'))}
     if len(matches) != 1:
