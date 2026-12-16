@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-p = argparse.ArgumentParser(prog='keenetic.sh', description='List interfaces, export static IPv4 routes, upload a .bat file, or remove all static IPv4 routes on one interface. Omit --password to prompt.')
+p = argparse.ArgumentParser(prog='keenetic.sh', description='List internet connections, export static IPv4 routes, upload a .bat file, or remove all static IPv4 routes on one interface. Omit --password to prompt.')
 p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove-all'])
 p.add_argument('--host', default='192.168.1.1', help='router host or HTTPS URL (bare host uses HTTP; default: %(default)s)')
 p.add_argument('--user', default='admin', help='router username (default: %(default)s)')
@@ -128,7 +128,8 @@ def main():
     interfaces = json.loads(request('/rci/show/interface'))
     if a.command == 'interfaces:list':
         for i in interfaces.values():
-            print(i['id'], i.get('description') or '', sep='\t')
+            if i.get('global'):
+                print(i['id'], i.get('description') or '', sep='\t')
         return
     matches = {i['id'] for i in interfaces.values() if a.interface in (i['id'], i.get('description'))}
     if len(matches) != 1:
