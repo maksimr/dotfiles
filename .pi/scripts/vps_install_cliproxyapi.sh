@@ -3,6 +3,10 @@
 # ssh root@<ip> 'bash -s' < vps_install_cliproxyapi.sh
 # Restart cliproxyapi after editing /etc/cliproxyapi/config.yaml:
 # systemctl restart cliproxyapi && systemctl is-active cliproxyapi
+# To stop:
+# systemctl stop cliproxyapi
+# To stop it and prevent it from starting after a reboot:
+# systemctl disable --now cliproxyapi
 set -euo pipefail
 umask 077
 
