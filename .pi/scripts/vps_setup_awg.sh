@@ -3,25 +3,27 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        "Usage: $0 [-v 2.x|3.x] [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [USER@]VPS_IP [SUBNET]" \
+        "Usage: $0 [-v 2.x|3.x] [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [-u UDP_PORT] [USER@]VPS_IP [SUBNET]" \
         "  $0 203.0.113.10 10.77.43.0/24" \
-        "  $0 -v 3.x -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
+        "  $0 -v 3.x -u 42173 -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
         'Default protocol: 2.x. Both client apps must support the selected protocol.' \
         'Fresh Ubuntu 24.04 or 26.04, root (default) or passwordless sudo.' \
         'SSH prompts for a password if needed. For -f, install sshpass and verify the host key first.' \
         'Default subnet: random private /24. Supply a private network CIDR up to /29.' \
-        'Enables UFW for SSH and UDP 51820. Clients tunnel IPv4 only.'
+        'Enables UFW for SSH and the AWG UDP port (default: 51820). Clients tunnel IPv4 only.'
 }
 
 ssh_cmd=(ssh)
 ssh_args=(-o ServerAliveInterval=30)
 version=2.x
-while getopts ':v:i:f:p:h' opt; do
+udp_port=51820
+while getopts ':v:i:f:p:u:h' opt; do
     case $opt in
         v) version=$OPTARG ;;
         i) ssh_args+=(-i "$OPTARG" -o IdentitiesOnly=yes) ;;
         f) ssh_cmd=(sshpass -f "$OPTARG" ssh -o StrictHostKeyChecking=yes -o PreferredAuthentications=password) ;;
         p) ssh_args+=(-p "$OPTARG") ;;
+        u) udp_port=$OPTARG ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -30,12 +32,15 @@ shift $((OPTIND - 1))
 if [[ $version != 2.x && $version != 3.x ]]; then
     echo 'Expected -v 2.x or -v 3.x.' >&2; exit 2
 fi
+if ! [[ $udp_port =~ ^[1-9][0-9]{0,4}$ ]] || (( udp_port > 65535 )); then
+    echo 'Expected -u UDP port from 1 to 65535.' >&2; exit 2
+fi
 if (( $# < 1 || $# > 2 )); then usage >&2; exit 2; fi
 host=$1
 [[ $host == *@* ]] || host=root@$host
 ip=${host#*@}
 subnet=${2-10.$((RANDOM % 256)).$((RANDOM % 256)).0/24}
-# OpenSSH passes the remote command through a shell. Only interpolate numeric addresses.
+# OpenSSH passes the remote command through a shell. Only interpolate validated arguments.
 if ! [[ $host =~ ^[a-zA-Z_][a-zA-Z0-9_-]*@[0-9]+(\.[0-9]+){3}$ &&
         $subnet =~ ^[0-9]+(\.[0-9]+){3}/[0-9]{1,2}$ ]]; then
     usage >&2; exit 2
@@ -44,18 +49,18 @@ fi
 run=bash
 [[ $host == root@* ]] || run='sudo -n bash'
 # Read the actual server-side SSH port before sudo drops SSH_CONNECTION.
-remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\" $version"
+remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\" $version $udp_port"
 "${ssh_cmd[@]}" "${ssh_args[@]}" "$host" "$remote" <<'REMOTE'
 set -euo pipefail
-endpoint=$1 subnet=$2 ssh_port=$3 version=$4
+endpoint=$1 subnet=$2 ssh_port=$3 version=$4 udp_port=$5
 fail() { echo "$*" >&2; exit 1; }
 # shellcheck source=/dev/null
 source /etc/os-release
 [[ $ID == ubuntu && ( $VERSION_ID == 24.04 || $VERSION_ID == 26.04 ) ]] || fail 'Expected Ubuntu 24.04 or 26.04.'
 conf=/etc/amnezia/amneziawg/awg0.conf
 [[ ! -e $conf && ! -e /root/awg ]] || fail 'Existing AmneziaWG files found. Refusing to overwrite them.'
-if ip link show awg0 &>/dev/null || [[ -n $(ss -Hlun 'sport = :51820') ]]; then
-    fail 'awg0 or UDP 51820 is already in use.'
+if ip link show awg0 &>/dev/null || [[ -n $(ss -Hlun "sport = :$udp_port") ]]; then
+    fail "awg0 or UDP $udp_port is already in use."
 fi
 nic=$(ip -4 route get 1.1.1.1 | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}')
 [[ $nic =~ ^[a-zA-Z0-9_.-]+$ && $ssh_port =~ ^[0-9]+$ ]] || fail 'Cannot determine WAN interface or SSH port.'
@@ -82,7 +87,7 @@ print(net[1], net[2], net[3])
 PY
 )
 read -r server pc1 pc2 <<< "$addresses"
-echo "Installing AmneziaWG $version on $endpoint:51820, subnet $subnet"
+echo "Installing AmneziaWG $version on $endpoint:$udp_port, subnet $subnet"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -qy --no-install-recommends ca-certificates curl gpg ufw iptables "linux-headers-$(uname -r)"
@@ -133,7 +138,7 @@ cat > awg0.conf <<EOF
 [Interface]
 PrivateKey = $server_key
 Address = $server/${subnet#*/}
-ListenPort = 51820
+ListenPort = $udp_port
 MTU = 1280
 PostUp = iptables -t nat -A POSTROUTING -s $subnet -o $nic -j MASQUERADE
 PostDown = iptables -t nat -D POSTROUTING -s $subnet -o $nic -j MASQUERADE
@@ -161,7 +166,7 @@ $params
 
 [Peer]
 PublicKey = $server_pub
-Endpoint = $endpoint:51820
+Endpoint = $endpoint:$udp_port
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 33
 EOF
@@ -171,7 +176,7 @@ client PC1 "$pc1"
 client PC2 "$pc2"
 
 ufw allow "$ssh_port/tcp"
-ufw allow 51820/udp
+ufw allow "$udp_port/udp"
 ufw route deny in on awg0 to 169.254.0.0/16
 ufw route allow in on awg0 out on "$nic" from "$subnet"
 ufw --force enable
@@ -180,7 +185,7 @@ sysctl -p /etc/sysctl.d/99-amneziawg.conf
 install -Dm600 awg0.conf "$conf"
 mv -T clients /root/awg
 systemctl enable --now awg-quick@awg0
-[[ $(awg show awg0 listen-port) == 51820 && $(awg show awg0 peers | wc -l) == 2 ]] || fail 'Check awg-quick@awg0.'
-echo "AmneziaWG $version ready at $endpoint:51820/udp. Server $server, subnet $subnet."
+[[ $(awg show awg0 listen-port) == "$udp_port" && $(awg show awg0 peers | wc -l) == 2 ]] || fail 'Check awg-quick@awg0.'
+echo "AmneziaWG $version ready at $endpoint:$udp_port/udp. Server $server, subnet $subnet."
 echo 'Private client profiles and QR codes: /root/awg/{PC1,PC2}.{conf,png}'
 REMOTE
