@@ -14,11 +14,12 @@ import urllib.request
 from urllib.parse import urlsplit
 
 p = argparse.ArgumentParser(prog='keenetic.sh', description='Manage Keenetic interfaces, static IPv4 routes and DNS routing lists. Downloads go to stdout. Omit --password to prompt.')
-p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:remove', 'routes:remove-all', 'dns:download', 'dns:upload'])
+p.add_argument('command', choices=['interfaces:list', 'routes:download', 'routes:upload', 'routes:move', 'routes:remove', 'routes:remove-all', 'dns:download', 'dns:upload'])
 p.add_argument('--host', default='192.168.1.1', help='router host or HTTPS URL (bare host uses HTTP; default: %(default)s)')
 p.add_argument('--user', default='admin', help='router username (default: %(default)s)')
 p.add_argument('--password')
 p.add_argument('--interface', help='required for routes: interface ID or exact description, e.g. PF1')
+p.add_argument('--to', help='routes:move only: move all routes from --interface to this interface ID or exact description')
 p.add_argument('--list', dest='list_name', help='DNS list name or ID; dns:upload creates or replaces the named list')
 p.add_argument('--exclusive-route', choices=('true', 'false'), help='routes:upload only: set or clear the exclusive flag on new and matching routes')
 selector = p.add_mutually_exclusive_group()
@@ -31,6 +32,11 @@ if a.command.startswith('routes:'):
         p.error('route commands require --interface')
 elif a.interface is not None:
     p.error(f'{a.command} does not take --interface')
+if a.command == 'routes:move':
+    if not (a.to or '').strip():
+        p.error('routes:move requires --to')
+elif a.to is not None:
+    p.error('--to is only valid for routes:move')
 if a.command.startswith('dns:'):
     if not (a.list_name or '').strip():
         p.error('DNS commands require --list')
@@ -222,6 +228,71 @@ def dns_list():
     apply_batches(batches, 'DNS upload', verify)
     print(f'{a.list_name}: {len(wanted)} entries.', file=sys.stderr)
 
+def interface_id(interfaces, name):
+    matches = {i['id'] for i in interfaces.values() if name in (i['id'], i.get('description'))}
+    if len(matches) != 1:
+        raise ValueError(f'unknown or ambiguous interface: {name}')
+    iface = matches.pop()
+    if not isinstance(iface, str) or not iface:
+        raise ValueError('invalid interface ID')
+    return iface
+
+def route_network(route):
+    addr = route.get('host') or route.get('network')
+    return ipaddress.IPv4Network((addr, route.get('mask', '255.255.255.255')))
+
+def move_routes(src, dst):
+    if src == dst:
+        raise ValueError('source and destination interfaces must differ')
+
+    def snapshot():
+        config = json.loads(request('/rci/show/rc/ip/route'))
+        if not isinstance(config, list):
+            raise ValueError('expected running IPv4 route list')
+        source, target = [], {}
+        for route in config:
+            route.pop('index', None)
+            if route.get('interface') == src:
+                source.append(route)
+            elif route.get('interface') == dst:
+                target.setdefault(route_network(route), []).append(route)
+        return source, target
+
+    source, target = snapshot()
+    wanted = {}
+    for route in source:
+        net = route_network(route)
+        copy = dict(route, interface=dst)
+        if net in wanted or (net in target and target[net] != [copy]):
+            raise ValueError(f'{net}: conflicting routes on {src} or {dst}; nothing moved')
+        wanted[net] = copy
+    additions = [{'ip': {'route': r}} for net, r in wanted.items() if net not in target]
+    removals = [remove_command(r) for r in source]
+
+    def check_target(current):
+        for net, route in wanted.items():
+            if current.get(net) != [route]:
+                raise ValueError(f'{net}: expected route not found on {dst}; configuration not saved')
+
+    def batches():
+        if additions:
+            for i in range(0, len(additions), BATCH_SIZE):
+                yield additions[i:i+BATCH_SIZE]
+            # Never remove the originals until every copy is present in the running config.
+            check_target(snapshot()[1])
+        for i in range(0, len(removals), BATCH_SIZE):
+            yield removals[i:i+BATCH_SIZE]
+
+    def verify():
+        remaining, current = snapshot()
+        check_target(current)
+        if remaining:
+            raise ValueError(f'routes remain on {src}; configuration not saved')
+
+    if source:
+        apply_batches(batches(), 'Move', verify)
+    print(f'{src} -> {dst}: moved {len(source)} routes.', file=sys.stderr)
+
 def main():
     if a.command.startswith('dns:'):
         return dns_list()
@@ -233,12 +304,9 @@ def main():
             if i.get('global'):
                 print(i.get('description') or i['id'])
         return
-    matches = {i['id'] for i in interfaces.values() if a.interface in (i['id'], i.get('description'))}
-    if len(matches) != 1:
-        raise ValueError(f'unknown or ambiguous interface: {a.interface}')
-    iface = matches.pop()
-    if not isinstance(iface, str) or not iface:
-        raise ValueError('invalid interface ID')
+    iface = interface_id(interfaces, a.interface)
+    if a.command == 'routes:move':
+        return move_routes(iface, interface_id(interfaces, a.to))
     config = json.loads(request('/rci/show/sc/ip/route'))
     if not isinstance(config, list):
         raise ValueError('expected configured IPv4 route list')
@@ -260,7 +328,7 @@ def main():
         addr = r.get('host') or r.get('network')
         if not addr:
             continue
-        net = ipaddress.IPv4Network((addr, r.get('mask', '255.255.255.255')))
+        net = route_network(r)
         gw = r.get('gateway') or '0.0.0.0'
         existing.setdefault(net, []).append(r)
         if not a.file and r.get('interface') == iface:
