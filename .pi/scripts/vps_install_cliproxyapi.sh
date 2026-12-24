@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install or update on systemd Linux. Run as root on the destination server.
+# Run as root on systemd Linux (glibc 2.17+) to install or update the dynamic-library plugin build.
+# Installs and updates enable plugin loading. Only install trusted plugins.
 # ssh root@<ip> 'bash -s' < vps_install_cliproxyapi.sh
 # Restart cliproxyapi after editing /etc/cliproxyapi/config.yaml:
 # systemctl restart cliproxyapi && systemctl is-active cliproxyapi
@@ -22,6 +23,7 @@ conf=/etc/cliproxyapi/config.yaml
 unit=/etc/systemd/system/cliproxyapi.service
 updating=false
 if [[ -f $bin && -x $bin && ! -L $bin && -f $conf && -f $unit ]]; then
+  [[ ! -L $conf ]] || die "Refusing to replace symlink: $conf"
   updating=true
 else
   for path in "$bin" "${conf%/*}" "$unit" /var/lib/cliproxyapi; do
@@ -29,7 +31,11 @@ else
   done
   if systemctl cat cliproxyapi.service >/dev/null 2>&1; then die 'Service already exists outside this installation.'; fi
 fi
-for cmd in curl openssl sha256sum tar; do command -v "$cmd" >/dev/null || die "Missing command: $cmd"; done
+for cmd in cmp curl getconf openssl sha256sum tar; do command -v "$cmd" >/dev/null || die "Missing command: $cmd"; done
+libc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || libc=
+if [[ $libc != 'glibc '* ]] || ! printf '%s\n' 2.17 "${libc#glibc }" | sort -V -C; then
+  die 'The plugin build requires glibc 2.17 or newer.'
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -37,7 +43,7 @@ cd "$tmp"
 releases=https://github.com/router-for-me/CLIProxyAPI/releases
 fetch() { curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$1" "$2"; }
 fetch checksums.txt "$releases/latest/download/checksums.txt"
-pattern="^([[:xdigit:]]{64})[[:space:]]+(CLIProxyAPI_([0-9]+\.[0-9]+\.[0-9]+)_linux_${arch}_no-plugin\.tar\.gz)$"
+pattern="^([[:xdigit:]]{64})[[:space:]]+(CLIProxyAPI_([0-9]+\.[0-9]+\.[0-9]+)_linux_${arch}\.tar\.gz)$"
 asset=
 while IFS= read -r line || [[ -n $line ]]; do
   [[ $line =~ $pattern ]] || continue
@@ -45,34 +51,84 @@ while IFS= read -r line || [[ -n $line ]]; do
   sha=${BASH_REMATCH[1]} asset=${BASH_REMATCH[2]} version=${BASH_REMATCH[3]}
 done < checksums.txt
 [[ -n $asset ]] || die "No matching $arch archive in latest release checksums."
+download=true
 if $updating; then
   # The binary prints its version banner with -h, without starting a server.
   banner=$("$bin" -h 2>&1)
   version_pattern='^CLIProxyAPI Version: v?([0-9]+\.[0-9]+\.[0-9]+),'
   [[ $banner =~ $version_pattern ]] || die 'Cannot determine installed version; nothing changed.'
   installed=${BASH_REMATCH[1]}
-  if printf '%s\n' "$version" "$installed" | sort -V -C; then
-    echo "Installed CLIProxyAPI $installed; latest release $version. No update needed."
-    exit 0
+  if [[ $installed != "$version" ]] && printf '%s\n' "$version" "$installed" | sort -V -C; then
+    download=false
   fi
 fi
-fetch "$asset" "$releases/download/v${version}/${asset}"
-printf '%s  %s\n' "$sha" "$asset" | sha256sum -c -
-tar -xzf "$asset" cli-proxy-api
+if $download; then
+  fetch "$asset" "$releases/download/v${version}/${asset}"
+  printf '%s  %s\n' "$sha" "$asset" | sha256sum -c -
+  tar -xzf "$asset" cli-proxy-api
+fi
 if $updating; then
-  # Stage on the binary's filesystem so the rename is atomic even if /tmp is separate.
+  # Stage each file on its own filesystem for atomic replacement and rollback.
   stage=$(mktemp -d "${bin%/*}/.cliproxyapi.XXXXXXXX")
   trap 'rm -rf -- "$tmp" "$stage"' EXIT
-  ln "$bin" "$stage/previous"
-  install -m 0755 cli-proxy-api "$stage/new"
-  mv -f "$stage/new" "$bin"
-  if systemctl restart cliproxyapi.service && systemctl is-active --quiet cliproxyapi.service; then
-    echo "Updated CLIProxyAPI from $installed to $version."
+  cfg=$(mktemp -d "${conf%/*}/.update.XXXXXXXX")
+  trap 'rm -rf -- "$tmp" "$stage" "$cfg"' EXIT
+  candidate=$bin
+  # The portable and plugin builds share the same version banner.
+  if $download && ! cmp -s "$bin" cli-proxy-api; then
+    candidate=$stage/new
+    install -m 0755 cli-proxy-api "$candidate"
+    ln "$bin" "$stage/previous"
+  fi
+
+  # Edit only direct children of the block-style plugins mapping, not individual plugins.
+  awk '
+    function finish() {
+      if (!indent) indent = "  "
+      if (!enabled) print indent "enabled: true"
+      if (!dir) print indent "dir: /var/lib/cliproxyapi/plugins"
+      inside = 0
+    }
+    inside && /^[^[:space:]#]/ { finish() }
+    /^plugins[[:space:]]*:/ {
+      if (found || $0 !~ /:[[:space:]]*(#.*)?$/) exit 1
+      inside = found = 1
+    }
+    inside && /^ +[^ #]/ {
+      depth = match($0, /[^ ]/) - 1
+      if (!indent) indent = substr($0, 1, depth)
+      if (depth == length(indent)) {
+        if (/^ +enabled[[:space:]]*:/) {
+          sub(/:[[:space:]]*(false|False|FALSE)/, ": true")
+          enabled = 1
+        }
+        if (/^ +dir[[:space:]]*:/) dir = 1
+      }
+    }
+    { print }
+    END {
+      if (!found) print "plugins:"
+      if (!found || inside) finish()
+    }
+  ' "$conf" > "$cfg/config.yaml" || die 'Expected a single block-style plugins section; nothing changed.'
+  "$candidate" -check-config -config "$cfg/config.yaml" | grep -E '"plugins_enabled":[[:space:]]*true' >/dev/null ||
+    die 'Cannot validate plugin-enabled config; nothing changed.'
+  if ! cmp -s "$conf" "$cfg/config.yaml"; then
+    ln "$conf" "$cfg/previous"
+    mv -f "$cfg/config.yaml" "$conf"
+  elif [[ $candidate == "$bin" ]]; then
+    echo "CLIProxyAPI $installed already has plugins enabled."
     exit 0
   fi
-  mv -f "$stage/previous" "$bin"
-  systemctl restart cliproxyapi.service || die 'Restored previous binary, but restart failed. Check journalctl -u cliproxyapi.'
-  die 'Update failed its service check; restored the previous binary and restarted.'
+  if { [[ $candidate == "$bin" ]] || mv -f "$candidate" "$bin"; } &&
+     systemctl restart cliproxyapi.service && systemctl is-active --quiet cliproxyapi.service; then
+    echo "CLIProxyAPI updated with plugins enabled."
+    exit 0
+  fi
+  if [[ -f $cfg/previous ]]; then mv -f "$cfg/previous" "$conf"; fi
+  if [[ -f $stage/previous && ! $stage/previous -ef $bin ]]; then mv -f "$stage/previous" "$bin"; fi
+  systemctl restart cliproxyapi.service || die 'Restored previous installation, but restart failed. Check journalctl -u cliproxyapi.'
+  die 'Update failed; restored the previous installation and restarted.'
 fi
 key=$(openssl rand -hex 32)
 management_key=$(openssl rand -hex 32)
@@ -95,6 +151,9 @@ access:
     - "$key"
 oauth:
   auth-dir: /var/lib/cliproxyapi/auth
+plugins:
+  enabled: true
+  dir: /var/lib/cliproxyapi/plugins
 routing:
   strategy: "round-robin"
   session-affinity: true
