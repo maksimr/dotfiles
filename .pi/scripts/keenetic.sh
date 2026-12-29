@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Keenetic interfaces, IPv4 static routes and DNS routing lists. Requires Python 3, no extra packages.
+# Keenetic interfaces, IPv4 static routes and DNS routing lists. Requires Python 3 and cryptography >= 44 for NDW4.
 exec python3 - "$@" <<'PY'
 import argparse
 import getpass
 import hashlib
+import hmac
 import http.cookiejar
 import ipaddress
 import json
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.request
+from base64 import b64decode, b64encode
 from urllib.parse import urlsplit
 
 p = argparse.ArgumentParser(prog='keenetic.sh', description='Manage Keenetic interfaces, static IPv4 routes and DNS routing lists. Downloads go to stdout. Omit --password to prompt.')
@@ -71,18 +74,65 @@ def request(path, body=None):
 
 def login():
     try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    except ImportError:
+        raise ValueError('NDW4 requires Python package cryptography >= 44')
+
+    try:
         request('/auth')
         return
     except urllib.error.HTTPError as e:
         if e.code != 401:
             raise
-        realm, challenge = e.headers.get('X-NDM-Realm'), e.headers.get('X-NDM-Challenge')
-    if not realm or not challenge:
-        raise ValueError('router did not return a Keenetic authentication challenge')
+        offers = e.headers.get_all('WWW-Authenticate', [])
+        if not any(re.search(r'(?:^|,\s*)x-ndw4-interactive\b', offer, re.I) for offer in offers):
+            raise ValueError('router does not offer NDW4 authentication')
+
+    # Both intermediate NDW4 replies carry their data in a 401 response.
+    def challenge(**fields):
+        try:
+            request('/auth', {'login': a.user, **fields})
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            data = e.headers.get('X-NDM-Data', '')
+            if data and len(data) <= 4096:
+                reply = json.loads(b64decode(data, validate=True))
+                if isinstance(reply, dict) and reply:
+                    return reply
+        raise ValueError('NDW4 login rejected')
+
     pw = a.password if a.password is not None else getpass.getpass('Router password: ')
-    key = hashlib.md5(f'{a.user}:{realm}:{pw}'.encode()).hexdigest()
-    digest = hashlib.sha256((challenge + key).encode()).hexdigest()
-    request('/auth', {'login': a.user, 'password': digest})
+    nonce = b64encode(secrets.token_bytes(16)).decode('ascii')
+    params = challenge(nonce=nonce)
+    salt = b64decode(params['salt'], validate=True)
+    server = params['nonce']
+    rounds, memory = params['iter'], params['memcost']
+    if (len(salt) != 16 or type(rounds) is not int or not 1 <= rounds <= 10
+            or type(memory) is not int or not 8 <= memory <= 65536
+            or not re.fullmatch(r'[!-~]{1,256}', server) or ',' in server or ';' in server):
+        raise ValueError('invalid NDW4 challenge')
+
+    key = Argon2id(salt=salt, length=64, iterations=rounds, lanes=1, memory_cost=memory).derive(pw.encode())
+    message = (f'login1={a.user},nonce1={nonce};iter2={rounds},memcost2={memory},'
+               f'nonce2={server},salt2={params["salt"]};login3={a.user},nonce3={server}')
+
+    def mac(key, text):
+        return hmac.digest(key, text.encode(), 'sha3_512')
+
+    client_key = mac(key, 'NDW4 Interactive Client Key')
+    stored_key = hashlib.sha3_512(client_key).digest()
+    server_key = mac(key, 'NDW4 Interactive Server Key')
+
+    def proof(text):
+        masked = bytes(x ^ y for x, y in zip(client_key, mac(stored_key, text)))
+        return b64encode(masked).decode('ascii')
+
+    signature = challenge(nonce=server, proof=proof(message))['signature']
+    if not hmac.compare_digest(b64decode(signature, validate=True), mac(server_key, message)):
+        raise ValueError('invalid NDW4 router signature')
+    final = proof(message + ';signature4=' + signature)
+    request('/auth', {'login': a.user, 'nonce': server, 'signature-proof': final})
 
 def batch(commands):
     replies = json.loads(request('/rci/', commands))
