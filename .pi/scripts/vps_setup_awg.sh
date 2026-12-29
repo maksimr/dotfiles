@@ -5,25 +5,30 @@ usage() {
     printf '%s\n' \
         "Usage: $0 [-v 2.x|3.x] [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [-u UDP_PORT] [USER@]VPS_IP [SUBNET]" \
         "  $0 203.0.113.10 10.77.43.0/24" \
-        "  $0 -v 3.x -u 42173 -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
-        'Default protocol: 2.x. Both client apps must support the selected protocol.' \
+        "  $0 -v 2.x -u 42173 -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
+        'Default protocol: 3.x. Both client apps must support the selected protocol.' \
         'Fresh Ubuntu 24.04 or 26.04, root (default) or passwordless sudo.' \
         'SSH prompts for a password if needed. For -f, install sshpass and verify the host key first.' \
         'Default subnet: random private /24. Supply a private network CIDR up to /29.' \
-        'Enables UFW for SSH and the AWG UDP port (default: 51820). Clients tunnel IPv4 only.'
+        'Enables UFW for SSH and the AWG UDP port (default: random free port in 10000-59999). Clients tunnel IPv4 only.'
 }
 
 ssh_cmd=(ssh)
 ssh_args=(-o ServerAliveInterval=30)
-version=2.x
-udp_port=51820
+version=3.x
+udp_port=auto
 while getopts ':v:i:f:p:u:h' opt; do
     case $opt in
         v) version=$OPTARG ;;
         i) ssh_args+=(-i "$OPTARG" -o IdentitiesOnly=yes) ;;
         f) ssh_cmd=(sshpass -f "$OPTARG" ssh -o StrictHostKeyChecking=yes -o PreferredAuthentications=password) ;;
         p) ssh_args+=(-p "$OPTARG") ;;
-        u) udp_port=$OPTARG ;;
+        u)
+            udp_port=$OPTARG
+            if ! [[ $udp_port =~ ^[1-9][0-9]{0,4}$ ]] || (( udp_port > 65535 )); then
+                echo 'Expected -u UDP port from 1 to 65535.' >&2; exit 2
+            fi
+            ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -31,9 +36,6 @@ done
 shift $((OPTIND - 1))
 if [[ $version != 2.x && $version != 3.x ]]; then
     echo 'Expected -v 2.x or -v 3.x.' >&2; exit 2
-fi
-if ! [[ $udp_port =~ ^[1-9][0-9]{0,4}$ ]] || (( udp_port > 65535 )); then
-    echo 'Expected -u UDP port from 1 to 65535.' >&2; exit 2
 fi
 if (( $# < 1 || $# > 2 )); then usage >&2; exit 2; fi
 host=$1
@@ -59,9 +61,16 @@ source /etc/os-release
 [[ $ID == ubuntu && ( $VERSION_ID == 24.04 || $VERSION_ID == 26.04 ) ]] || fail 'Expected Ubuntu 24.04 or 26.04.'
 conf=/etc/amnezia/amneziawg/awg0.conf
 [[ ! -e $conf && ! -e /root/awg ]] || fail 'Existing AmneziaWG files found. Refusing to overwrite them.'
-if ip link show awg0 &>/dev/null || [[ -n $(ss -Hlun "sport = :$udp_port") ]]; then
-    fail "awg0 or UDP $udp_port is already in use."
+if ip link show awg0 &>/dev/null; then fail 'awg0 is already in use.'; fi
+candidates=$udp_port
+if [[ $udp_port == auto ]]; then
+    candidates=$(shuf -i 10000-59999 -n 32 | grep -vxE '51820|51821')
 fi
+for udp_port in $candidates; do
+    busy=$(ss -Huan "sport = :$udp_port")
+    [[ -z $busy ]] && break
+done
+[[ -z $busy ]] || fail "No free AWG UDP port (last tried $udp_port)."
 nic=$(ip -4 route get 1.1.1.1 | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}')
 [[ $nic =~ ^[a-zA-Z0-9_.-]+$ && $ssh_port =~ ^[0-9]+$ ]] || fail 'Cannot determine WAN interface or SSH port.'
 
@@ -107,18 +116,58 @@ umask 077
 mkdir clients
 server_key=$(awg genkey)
 server_pub=$(awg pubkey <<< "$server_key")
-params='Jc = 3
-Jmin = 20
-Jmax = 60
-S1 = 77
-S2 = 38
-S3 = 39
-S4 = 20
-H1 = 828867884-1200858192
-H2 = 1233374702-1326923509
-H3 = 1678992258-1689940433
-H4 = 1763420496-1994608738
-I1 = <r 93>'
+params=$(python3 - "$version" <<'PY'
+import sys
+from random import SystemRandom
+from struct import pack
+
+rng = SystemRandom()
+v3 = sys.argv[1] == '3.x'
+jmin = rng.randint(40, 89)
+print(f'Jc = {rng.randint(3, 6)}')
+print(f'Jmin = {jmin}')
+print(f'Jmax = {jmin + rng.randint(50, 250)}')
+
+# Keep handshake lengths distinct. Header protection needs at least 12 padding bytes.
+lengths = set()
+handshakes = [(148, 15, 150), (92, 15, 150), (64, 12 if v3 else 8, 55)]
+for i, (base, low, high) in enumerate(handshakes, 1):
+    pad = rng.choice([n for n in range(low, high + 1) if base + n not in lengths])
+    lengths.add(base + pad)
+    print(f'S{i} = {pad}')
+# Transport lengths are 32 + S4 + 16*k before optional content padding.
+reserved = {0} | {size % 16 for size in lengths}
+s4 = rng.choice([n for n in range(12 if v3 else 4, 28) if n % 16 not in reserved])
+print(f'S4 = {s4}')
+
+if v3:
+    headers = range(1, 5)  # HeaderProtectionKey encrypts the message types.
+else:
+    # Use disjoint ranges within the signed 32-bit limit of Windows clients.
+    while True:
+        bounds = sorted(rng.sample(range(5, 2**31), 8))
+        pairs = list(zip(bounds[::2], bounds[1::2]))
+        if all(hi - lo >= 1000 for lo, hi in pairs):
+            break
+    headers = [f'{lo}-{hi}' for lo, hi in pairs]
+for i, header in enumerate(headers, 1):
+    print(f'H{i} = {header}')
+
+# Random-only I1 stalled after the handshake. Use bivlked's DNS reply shape,
+# with a fresh transaction ID and name label on each transmission.
+label = rng.randint(20, 62)
+answers = rng.randint(1, 2)
+head = pack('!5HB', 0x8580, 1, answers, 0, 0, label)
+tail = b'\x04cdns\x06icloud\x03com\x00' + pack('!HH', 1, 1)
+ttl = rng.choice((60, 300, 900, 3600))
+for _ in range(answers):
+    first = rng.choice([n for n in range(1, 224) if n not in (10, 127)])
+    tail += pack('!HHHIH4B', 0xc00c, 1, 1, ttl, 4, first,
+                 rng.randrange(256), rng.randrange(256), rng.randint(1, 254))
+assert len(head) == 11 and len(tail) == 21 + 16 * answers
+print(f'I1 = <r 2><b 0x{head.hex()}><rc {label}><b 0x{tail.hex()}>')
+PY
+)
 if [[ $version == 3.x ]]; then
     header_key=$(awg genkey)
     params+="
