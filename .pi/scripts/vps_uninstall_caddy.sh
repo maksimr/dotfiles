@@ -15,13 +15,22 @@ case $status in
   *) die "Unexpected Caddy package state: $status" ;;
 esac
 
-# Match only the single-site template and its two earlier API route lists.
+# Match only the installer templates, including the optional DNS site.
 conf=/etc/caddy/Caddyfile
 [[ -f $conf && ! -L $conf ]] || die "Missing or symlinked $conf; nothing changed."
 ip=$(awk '$1 == "default_sni" {print $2}' "$conf")
-[[ $ip =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "Unrecognized $conf; nothing changed."
-matches_config() {
-  cmp -s "$conf" - <<EOF
+dns=
+if [[ $ip == '{$VPS_IP}' ]]; then
+  dns=$(awk '/^[[:alnum:]]/ && $1 !~ /^https:/ {print $1}' "$conf")
+  if [[ -n $dns ]]; then
+    label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ ${#dns} -le 253 && $dns =~ ^($label[.])+$label$ && ! $dns =~ [.][0-9]+$ ]] || die "Unrecognized DNS name in $conf."
+  fi
+else
+  [[ $ip =~ ^[0-9]+([.][0-9]+){3}$ ]] || die "Unrecognized $conf; nothing changed."
+fi
+render_config() {
+  cat <<EOF
 {
 	default_sni $ip
 	servers {
@@ -44,7 +53,24 @@ https://$ip {
 	}
 }
 EOF
+  if [[ -n $dns ]]; then
+    cat <<EOF
+
+$dns {
+	@api path /v1/* /v1beta/* /v0/management/*
+
+	handle @api {
+		reverse_proxy 127.0.0.1:8317
+	}
+
+	handle {
+		respond 404
+	}
 }
+EOF
+  fi
+}
+matches_config() { render_config "$1" | cmp -s "$conf" -; }
 matches_config $'@api path /v1/* /v1beta/* /v0/management/*\n\thandle @api' ||
   matches_config $'@api path /v1/* /v1beta/*\n\thandle @api' ||
   matches_config 'handle /v1/*' || die "Custom $conf found; nothing changed."
