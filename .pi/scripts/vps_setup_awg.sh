@@ -3,10 +3,10 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        "Usage: $0 [-v 2.x|3.x] [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [-u UDP_PORT] [USER@]VPS_IP [SUBNET]" \
+        "Usage: $0 [-i SSH_KEY | -f PASSWORD_FILE] [-p SSH_PORT] [-u UDP_PORT] [USER@]VPS_IP [SUBNET]" \
         "  $0 203.0.113.10 10.77.43.0/24" \
-        "  $0 -v 2.x -u 42173 -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
-        'Default protocol: 3.x. Both client apps must support the selected protocol.' \
+        "  $0 -u 42173 -i ~/.ssh/id_ed25519 ubuntu@203.0.113.10" \
+        'Both client apps must support AmneziaWG 3.x.' \
         'Fresh Ubuntu 24.04 or 26.04, root (default) or passwordless sudo.' \
         'SSH prompts for a password if needed. For -f, install sshpass and verify the host key first.' \
         'Default subnet: random private /24. Supply a private network CIDR up to /29.' \
@@ -15,11 +15,9 @@ usage() {
 
 ssh_cmd=(ssh)
 ssh_args=(-o ServerAliveInterval=30)
-version=3.x
 udp_port=auto
-while getopts ':v:i:f:p:u:h' opt; do
+while getopts ':i:f:p:u:h' opt; do
     case $opt in
-        v) version=$OPTARG ;;
         i) ssh_args+=(-i "$OPTARG" -o IdentitiesOnly=yes) ;;
         f) ssh_cmd=(sshpass -f "$OPTARG" ssh -o StrictHostKeyChecking=yes -o PreferredAuthentications=password) ;;
         p) ssh_args+=(-p "$OPTARG") ;;
@@ -34,9 +32,6 @@ while getopts ':v:i:f:p:u:h' opt; do
     esac
 done
 shift $((OPTIND - 1))
-if [[ $version != 2.x && $version != 3.x ]]; then
-    echo 'Expected -v 2.x or -v 3.x.' >&2; exit 2
-fi
 if (( $# < 1 || $# > 2 )); then usage >&2; exit 2; fi
 host=$1
 [[ $host == *@* ]] || host=root@$host
@@ -51,10 +46,10 @@ fi
 run=bash
 [[ $host == root@* ]] || run='sudo -n bash'
 # Read the actual server-side SSH port before sudo drops SSH_CONNECTION.
-remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\" $version $udp_port"
+remote="$run -s -- $ip $subnet \"\${SSH_CONNECTION##* }\" $udp_port"
 "${ssh_cmd[@]}" "${ssh_args[@]}" "$host" "$remote" <<'REMOTE'
 set -euo pipefail
-endpoint=$1 subnet=$2 ssh_port=$3 version=$4 udp_port=$5
+endpoint=$1 subnet=$2 ssh_port=$3 udp_port=$4
 fail() { echo "$*" >&2; exit 1; }
 # shellcheck source=/dev/null
 source /etc/os-release
@@ -96,7 +91,7 @@ print(net[1], net[2], net[3])
 PY
 )
 read -r server pc1 pc2 <<< "$addresses"
-echo "Installing AmneziaWG $version on $endpoint:$udp_port, subnet $subnet"
+echo "Installing AmneziaWG 3.x on $endpoint:$udp_port, subnet $subnet"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -qy --no-install-recommends ca-certificates curl gpg ufw iptables "linux-headers-$(uname -r)"
@@ -116,13 +111,11 @@ umask 077
 mkdir clients
 server_key=$(awg genkey)
 server_pub=$(awg pubkey <<< "$server_key")
-params=$(python3 - "$version" <<'PY'
-import sys
+params=$(python3 <<'PY'
 from random import SystemRandom
 from struct import pack
 
 rng = SystemRandom()
-v3 = sys.argv[1] == '3.x'
 jmin = rng.randint(40, 89)
 print(f'Jc = {rng.randint(3, 6)}')
 print(f'Jmin = {jmin}')
@@ -130,28 +123,19 @@ print(f'Jmax = {jmin + rng.randint(50, 250)}')
 
 # Keep handshake lengths distinct. Header protection needs at least 12 padding bytes.
 lengths = set()
-handshakes = [(148, 15, 150), (92, 15, 150), (64, 12 if v3 else 8, 55)]
+handshakes = [(148, 15, 150), (92, 15, 150), (64, 12, 55)]
 for i, (base, low, high) in enumerate(handshakes, 1):
     pad = rng.choice([n for n in range(low, high + 1) if base + n not in lengths])
     lengths.add(base + pad)
     print(f'S{i} = {pad}')
 # Transport lengths are 32 + S4 + 16*k before optional content padding.
 reserved = {0} | {size % 16 for size in lengths}
-s4 = rng.choice([n for n in range(12 if v3 else 4, 28) if n % 16 not in reserved])
+s4 = rng.choice([n for n in range(12, 28) if n % 16 not in reserved])
 print(f'S4 = {s4}')
 
-if v3:
-    headers = range(1, 5)  # HeaderProtectionKey encrypts the message types.
-else:
-    # Use disjoint ranges within the signed 32-bit limit of Windows clients.
-    while True:
-        bounds = sorted(rng.sample(range(5, 2**31), 8))
-        pairs = list(zip(bounds[::2], bounds[1::2]))
-        if all(hi - lo >= 1000 for lo, hi in pairs):
-            break
-    headers = [f'{lo}-{hi}' for lo, hi in pairs]
-for i, header in enumerate(headers, 1):
-    print(f'H{i} = {header}')
+# HeaderProtectionKey encrypts the message types.
+for i in range(1, 5):
+    print(f'H{i} = {i}')
 
 # Random-only I1 stalled after the handshake. Use bivlked's DNS reply shape,
 # with a fresh transaction ID and name label on each transmission.
@@ -168,21 +152,19 @@ assert len(head) == 11 and len(tail) == 21 + 16 * answers
 print(f'I1 = <r 2><b 0x{head.hex()}><rc {label}><b 0x{tail.hex()}>')
 PY
 )
-if [[ $version == 3.x ]]; then
-    header_key=$(awg genkey)
-    params+="
+header_key=$(awg genkey)
+params+="
 HeaderProtectionKey = $header_key
 ContentPaddingAddition = 32-128"
-    # Older modules may silently ignore 3.x settings. Check before committing any profiles.
-    (
-        probe=awgtest$$
-        ip link add "$probe" type amneziawg
-        trap 'ip link del "$probe"' EXIT
-        printf '[Interface]\n%s\n' "$params" | awg setconf "$probe" /dev/stdin 2>/dev/null || fail 'Cannot apply AmneziaWG 3.x settings.'
-        live=$(awg showconf "$probe")
-        [[ $live == *"HeaderProtectionKey = $header_key"* && $live == *'ContentPaddingAddition = 32-128'* ]] || fail 'The loaded module does not support AmneziaWG 3.x.'
-    )
-fi
+# Older modules may silently ignore 3.x settings. Check before committing any profiles.
+(
+    probe=awgtest$$
+    ip link add "$probe" type amneziawg
+    trap 'ip link del "$probe"' EXIT
+    printf '[Interface]\n%s\n' "$params" | awg setconf "$probe" /dev/stdin 2>/dev/null || fail 'Cannot apply AmneziaWG 3.x settings.'
+    live=$(awg showconf "$probe")
+    [[ $live == *"HeaderProtectionKey = $header_key"* && $live == *'ContentPaddingAddition = 32-128'* ]] || fail 'The loaded module does not support AmneziaWG 3.x.'
+)
 cat > awg0.conf <<EOF
 [Interface]
 PrivateKey = $server_key
@@ -235,6 +217,6 @@ install -Dm600 awg0.conf "$conf"
 mv -T clients /root/awg
 systemctl enable --now awg-quick@awg0
 [[ $(awg show awg0 listen-port) == "$udp_port" && $(awg show awg0 peers | wc -l) == 2 ]] || fail 'Check awg-quick@awg0.'
-echo "AmneziaWG $version ready at $endpoint:$udp_port/udp. Server $server, subnet $subnet."
+echo "AmneziaWG 3.x ready at $endpoint:$udp_port/udp. Server $server, subnet $subnet."
 echo 'Private client profiles and QR codes: /root/awg/{PC1,PC2}.{conf,png}'
 REMOTE
