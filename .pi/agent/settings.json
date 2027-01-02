@@ -3,7 +3,7 @@
   "theme": "dark",
   "defaultProvider": "openai-codex",
   "defaultModel": "gpt-6.3-astra",
-  "defaultThinkingLevel": "high",
+  "defaultThinkingLevel": "xhigh",
   "enableSkillCommands": true,
   "defaultTools": [
     "+codemode"
